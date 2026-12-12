@@ -42,7 +42,9 @@ def make_search_docs(index_dir: Path) -> StructuredTool | None:
     index = retrieval.load_index(index_dir)  # loaded once, not at every tool call
 
     def search_docs(query: str) -> list[dict]:
-        return retrieval.search(query, k=4, index=index)
+        # The index counts pages from 0 (the convention of the evaluation data).
+        # The model cites what it is given, and a reader counts from 1.
+        return [{**passage, "page": passage["page"] + 1} for passage in retrieval.search(query, k=4, index=index)]
 
     # StructuredTool.from_function is what @tool does, with one difference: the
     # description is passed in instead of being read from a fixed docstring.
@@ -121,11 +123,12 @@ def web_search(query: str) -> list[dict] | str:
 
 
 # --- The toolbox ----------------------------------------------------------------
-def build_tools(index_dir: Path = retrieval.INDEX_DIR) -> dict:
+def build_tools(index_dir: Path | None = retrieval.INDEX_DIR) -> dict:
     """The tools for one set of indexed documents. Call it again after indexing new
-    documents: the description of search_docs is rebuilt from the new catalogue."""
+    documents: the description of search_docs is rebuilt from the new catalogue.
+    With index_dir=None, or an empty index, there is no search_docs tool."""
     tools = {"calculator": calculator, "web_search": web_search}
-    search_docs = make_search_docs(index_dir)
+    search_docs = make_search_docs(index_dir) if index_dir else None
     if search_docs is not None:
         tools = {"search_docs": search_docs, **tools}
     return tools

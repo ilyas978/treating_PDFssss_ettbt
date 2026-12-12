@@ -1,124 +1,166 @@
-import streamlit as st
-import os
+"""The web interface: upload documents, then ask the agent.
+
+    streamlit run main.py
+
+Streamlit runs this whole file again from top to bottom at every interaction
+(a click, a question). So anything that must survive a rerun is kept either in
+st.session_state (per browser tab) or behind st.cache_resource (shared, built once).
+"""
+import hashlib
+import math
+import re
 from pathlib import Path
-from PyPDF2 import PdfReader
-from dotenv import load_dotenv
 
-from langchain_text_splitters import RecursiveCharacterTextSplitter
-from langchain_google_genai import GoogleGenerativeAIEmbeddings, ChatGoogleGenerativeAI
-from langchain_community.vectorstores import FAISS
-from langchain_core.prompts import PromptTemplate
+import streamlit as st
 
-load_dotenv(dotenv_path=Path(__file__).parent / ".env")
+import retrieval
+from config import GOOGLE_API_KEY, MODEL, ROOT
+from tools import build_tools
 
-api_key = os.getenv("GOOGLE_API_KEY")
-if not api_key:
-    raise ValueError("GOOGLE_API_KEY non trouvée ! Vérifie ton fichier .env")
+st.set_page_config("Document agent", page_icon=":scroll:")
 
+if not GOOGLE_API_KEY:
+    st.error("GOOGLE_API_KEY is missing. Copy .env.example to .env and put your key in it.")
+    st.stop()
 
-def get_pdf_text(pdf_docs):
-    text = ""
-    for pdf in pdf_docs:
-        pdf_reader = PdfReader(pdf)
-        for page in pdf_reader.pages:
-            text += page.extract_text()
-    return text
+import agent  # noqa: E402  after the key check, because importing it creates the model client
+
+UPLOAD_DIR = ROOT / "data" / "uploads"
 
 
-def get_text_chunks(text):
-    text_splitter = RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=200)
-    chunks = text_splitter.split_text(text)
-    return chunks
+# --- Indexing the uploaded documents ------------------------------------------------
+def save_uploads(files) -> Path:
+    """Write the uploaded PDFs to a folder named after their content.
 
-
-def get_vector_store(text_chunks):
-    embeddings = GoogleGenerativeAIEmbeddings(
-    model="models/gemini-embedding-001",
-    google_api_key=api_key,
-    client_options={"api_endpoint": "generativelanguage.googleapis.com"}
-)
-    vector_store = FAISS.from_texts(text_chunks, embedding=embeddings)
-    vector_store.save_local("faiss_index")
-
-
-def get_conversational_chain():
-    prompt_template = """
-    Answer the question as detailed as possible from the provided context.
-    If the answer is not in the provided context, say "answer is not available in the context".
-    Do not provide a wrong answer.
-
-    Context:\n {context}\n
-    Question:\n {question}\n
-
-    Answer:
+    The same documents always land in the same folder, so an index that is
+    already built is reused instead of paying for the embeddings again, and an
+    interrupted build resumes where it stopped.
     """
-    model = ChatGoogleGenerativeAI(
-        model="gemini-3.8-flash",
-        google_api_key=api_key
-    )
-    prompt = PromptTemplate(template=prompt_template, input_variables=["context", "question"])
-    return model, prompt
+    files = sorted(files, key=lambda file: file.name)
+    digest = hashlib.sha256()
+    for file in files:
+        digest.update(file.name.encode("utf-8"))
+        digest.update(file.getvalue())
+    folder = UPLOAD_DIR / digest.hexdigest()[:12]
+    (folder / "pdfs").mkdir(parents=True, exist_ok=True)
+    for file in files:
+        (folder / "pdfs" / safe_name(file.name)).write_bytes(file.getvalue())
+    return folder
 
 
-def user_input(user_question):
-    if not os.path.exists("faiss_index/index.faiss"):
-        st.warning("⚠️ Aucun document indexé. Veuillez d'abord uploader des PDFs et cliquer sur 'Submit & Process'.")
+def safe_name(name: str) -> str:
+    """A file name chosen by the user is untrusted: keep letters, digits, dot, dash, underscore.
+    It also becomes the document's name in the catalogue, which the model reads."""
+    stem = re.sub(r"[^\w.-]", "_", Path(name).stem)[:60]
+    return f"{stem or 'document'}.pdf"
+
+
+def minutes_left(done: int, total: int) -> int:
+    """Each batch after the first one waits a minute for the free-tier quota."""
+    batches = math.ceil((total - done) / retrieval.BATCH_SIZE)
+    return batches if done else batches - 1
+
+
+def index_uploads(files) -> Path:
+    """Index the uploaded files and return the folder of their index."""
+    folder = save_uploads(files)
+    index_dir = folder / "index"
+    # The catalogue is written last: if it exists, this index is complete.
+    if retrieval.load_catalog(index_dir):
+        return index_dir
+
+    bar = st.progress(0.0, text="Reading the documents...")
+
+    def show(done: int, total: int) -> None:
+        wait = minutes_left(done, total)
+        bar.progress(done / total, text=f"{done}/{total} passages indexed" + (f", about {wait} min left" if wait else ""))
+
+    retrieval.build_index(sorted((folder / "pdfs").glob("*.pdf")), index_dir, on_progress=show)
+    bar.empty()
+    return index_dir
+
+
+# --- The agent ----------------------------------------------------------------------
+@st.cache_resource(show_spinner=False)
+def get_agent(index_dir: str | None):
+    """Build the tools and the graph once per set of documents, not at every rerun.
+    The description of search_docs is generated here, from the catalogue of that index."""
+    return agent.build_agent(build_tools(Path(index_dir) if index_dir else None))
+
+
+def plain_dollars(text: str) -> str:
+    """Streamlit reads a pair of $ as a formula, which garbles amounts such as "$5 and $7"."""
+    return text.replace("$", "\\$")
+
+
+def show_run(record: dict) -> None:
+    """Display one run of the agent: the answer, what it cost, and every step it took."""
+    if record["stopped"] == "error":
+        st.error(f"The run failed: {record['error']}")
         return
+    st.markdown(plain_dollars(record["answer"]) or "_No answer._")
+    if record["stopped"] != "answered":
+        st.warning("The agent reached its step limit, so this answer may be incomplete.")
 
-    embeddings = GoogleGenerativeAIEmbeddings(
-        model="models/gemini-embedding-001",
-        google_api_key=api_key
+    tools_used = ", ".join(record["tools_used"]) or "no tool"
+    st.caption(
+        f"Tools: {tools_used} · {record['model_calls']} model calls · "
+        f"{record['input_tokens'] + record['output_tokens']} tokens · {record['latency_s']} s"
     )
-    new_db = FAISS.load_local("faiss_index", embeddings, allow_dangerous_deserialization=True)
-    docs = new_db.similarity_search(user_question)
-
-    model, prompt = get_conversational_chain()
-    context = "\n\n".join([doc.page_content for doc in docs])
-    final_prompt = prompt.format(context=context, question=user_question)
-    response = model.invoke(final_prompt)
-    st.write("Reply: ", response.text)
-
-
-def main():
-    st.set_page_config("Multi PDF Chatbot", page_icon=":scroll:")
-    st.header("Multi-PDF's 📚 - Chat Agent 🤖")
-
-    user_question = st.text_input("Ask a Question from the PDF Files uploaded .. ✍️📝")
-
-    if user_question:
-        user_input(user_question)
-
-    with st.sidebar:
-        st.markdown("## 🤖")
-        st.write("---")
-
-        st.title("📁 PDF File's Section")
-        pdf_docs = st.file_uploader(
-            "Upload your PDF Files & \n Click on the Submit & Process Button",
-            accept_multiple_files=True
-        )
-        if st.button("Submit & Process"):
-            if not pdf_docs:
-                st.error("❌ Veuillez uploader au moins un fichier PDF.")
-            else:
-                with st.spinner("Processing..."):
-                    raw_text = get_pdf_text(pdf_docs)
-                    text_chunks = get_text_chunks(raw_text)
-                    get_vector_store(text_chunks)
-                    st.success("✅ Done")
-
-        st.write("---")
-        st.write("AI App created by @ Ilyas ettbti" )
-
-    st.markdown(
-        """
-        <div style="position: fixed; bottom: 0; left: 0; width: 100%; background-color: #0E1117; padding: 15px; text-align: center;">
-            © <a href="https://github.com/gurpreetkaurjethra" target="_blank">Ilyas ettbti</a> | Powered with Farah's love ❤️
-        </div>
-        """,
-        unsafe_allow_html=True
-    )
+    with st.expander("Steps"):
+        for step in record["steps"]:
+            if step["node"] == "tools":
+                st.markdown(f"**{step['tool']}** returned {step['output_chars']} characters:")
+                st.code(step["output"], language=None, wrap_lines=True)
+            for call in step.get("tool_calls", []):
+                st.markdown(f"The model calls **{call['tool']}** with `{call['args']}`")
 
 
-if __name__ == "__main__":
-    main()
+# --- The page -----------------------------------------------------------------------
+st.session_state.setdefault("index_dir", None)  # the documents of this browser tab
+st.session_state.setdefault("history", [])  # the runs of this browser tab
+
+with st.sidebar:
+    st.header("Documents")
+    uploads = st.file_uploader("Upload PDF files", type="pdf", accept_multiple_files=True)
+    if st.button("Index documents", disabled=not uploads):
+        try:
+            st.session_state.index_dir = str(index_uploads(uploads))
+        except Exception as error:  # no text in the PDF, quota reached, network down...
+            st.error(f"Indexing failed: {type(error).__name__}: {str(error)[:300]}")
+
+    catalog = retrieval.load_catalog(Path(st.session_state.index_dir)) if st.session_state.index_dir else []
+    if catalog:
+        st.subheader("Indexed")
+        for document in catalog:
+            st.markdown(f"**{document['source']}** ({document['pages']} pages)")
+            # This summary is what the model reads to decide whether to search the document.
+            st.caption(document["summary"])
+        if st.button("Remove documents"):
+            st.session_state.index_dir = None
+            st.rerun()
+    else:
+        st.info("No document indexed: the agent can only use the web and the calculator.")
+    st.caption(f"Model: {MODEL}")
+    st.caption("App created by Ilyas ettbti")
+
+st.title("Document agent")
+st.caption(
+    "Ask a question. The agent decides by itself whether to search your documents, search the web or "
+    "calculate. Each question is handled on its own: the agent does not remember the previous ones."
+)
+
+for past in st.session_state.history:
+    with st.chat_message("user"):
+        st.markdown(plain_dollars(past["question"]))
+    with st.chat_message("assistant"):
+        show_run(past)
+
+if question := st.chat_input("Ask a question"):
+    with st.chat_message("user"):
+        st.markdown(plain_dollars(question))
+    with st.chat_message("assistant"):
+        with st.spinner("Working..."):
+            record = agent.run(question, verbose=False, graph=get_agent(st.session_state.index_dir))
+        show_run(record)
+    st.session_state.history.append(record)

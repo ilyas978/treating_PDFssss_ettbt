@@ -1,40 +1,57 @@
-# 📚 Multi-PDF RAG Chatbot | Gemini 2.0 Flash & LangChain
+# 📚 Document Agent | Gemini, LangGraph & FAISS
 
-This project is a **Retrieval-Augmented Generation (RAG)** application designed to interact with multiple PDF documents. By leveraging the latest **Gemini 2.0 Flash** model, it provides high-speed, context-aware answers based on private data provided by the user.
+Upload your PDF documents, then ask a question. A **tool-using agent** decides by itself, at every step, whether to search your documents, search the web or calculate, and answers with the document and page it used.
 
----
-
-## 🌟 Key Features
-
-* **Multi-Document Ingestion**: Upload multiple PDF files and query them simultaneously.
-* **Semantic Retrieval**: Uses `FAISS` vector database to find the most relevant context, going beyond simple keyword matching.
-* **Gemini 2.0 Flash Integration**: Optimized for fast and accurate natural language generation.
-* **Smart Context Management**: Implements text chunking with overlap to preserve semantic meaning across document segments.
-* **Safety & Reliability**: Custom prompt engineering to prevent hallucinations and ensure responses are strictly based on the provided PDFs.
+The project started as a fixed Retrieval-Augmented Generation (RAG) chain: retrieve once, then generate once. That chain is kept in `baseline.py` as the reference the agent is compared with.
 
 ---
 
-## 🏗️ Architecture
+## 🌟 What it does
 
-The system follows the standard RAG lifecycle:
-1.  **Extraction**: Text is extracted from PDFs using `PyPDF2`.
-2.  **Chunking**: Text is split into 1000-character segments with a 200-character overlap.
-3.  **Embedding**: Text chunks are converted into vectors using `GoogleGenerativeAIEmbeddings`.
-4.  **Vector Store**: Embeddings are stored locally in a `FAISS` index.
-5.  **Querying**: When a question is asked, the system retrieves relevant chunks and sends them to the LLM as context.
+* **Any documents**: nothing in the code is tied to a subject. At indexing time, a short catalogue of the uploaded documents is written (name, pages, a one-sentence summary), and the description of the search tool is generated from it.
+* **Three tools**: `search_docs` (semantic search in your documents), `web_search` (DuckDuckGo), `calculator` (arithmetic, evaluated safely without `eval`).
+* **The model chooses**: it reads the question and the tool descriptions, and asks for a tool or answers. It can chain several tools, for example find two figures in a document, then compute a ratio.
+* **Bounded**: at most 4 rounds of tool calls, after which the model has to answer with what it has.
+* **Traceable**: every run is recorded in `data/traces.jsonl` (tools called, arguments, tokens, latency), and the app shows the steps under each answer.
 
+---
 
+## 🏗️ How it works
+
+**Indexing** (once per set of documents)
+1. Text is extracted page by page with `PyPDF2`.
+2. Pages are split into 1000-character chunks with a 200-character overlap. Each chunk remembers its document and page.
+3. Chunks are embedded with `gemini-embedding-001` and stored in a local `FAISS` index.
+4. A catalogue of the documents is written next to the index.
+
+**Answering** (for each question)
+1. The model receives the system prompt, the question and the descriptions of the tools.
+2. It either asks for a tool call or writes the answer.
+3. Our code runs the tool and sends the result back to the model.
+4. Steps 2 and 3 repeat until the model answers or the budget is spent.
+
+The loop is a small `LangGraph` graph with two nodes, `model` and `tools`.
+
+| File | Role |
+|---|---|
+| `main.py` | Streamlit interface |
+| `agent.py` | The graph, the step budget, the traces |
+| `tools.py` | The three tools and their descriptions |
+| `retrieval.py` | Extraction, chunking, index, catalogue, search |
+| `baseline.py` | The fixed RAG chain used as reference |
+| `evaluate.py`, `eval/` | Evaluation harness and question set |
+| `scripts/download_data.py` | Downloads the evaluation corpus (FinanceBench) |
 
 ---
 
 ## 🛠️ Tech Stack
 
-* **Language**: Python 3.9+
-* **LLM**: Google Gemini 2.0 Flash
-* **Orchestration**: LangChain (Core, Community, Google GenAI)
-* **Vector DB**: FAISS (Facebook AI Similarity Search)
+* **Language**: Python 3.10+ (developed on 3.12)
+* **LLM**: Google Gemini (`gemini-3.5-flash-lite` by default, set `GEMINI_MODEL` to change it)
+* **Agent**: LangGraph, LangChain (Core, Community, Google GenAI)
+* **Vector DB**: FAISS
+* **Web search**: DuckDuckGo (`ddgs`)
 * **UI**: Streamlit
-* **Environment**: Python-dotenv (Secrets Management)
 
 ---
 
@@ -68,4 +85,16 @@ The `.env` file is ignored by Git. Never commit it.
 streamlit run main.py
 ```
 
-Upload one or more PDF files in the sidebar, click **Submit & Process**, then ask your questions. The FAISS index is built locally in `faiss_index/` and is not versioned.
+Upload one or more PDF files in the sidebar, click **Index documents**, then ask your questions. Without documents, the agent still works with the web and the calculator.
+
+Uploaded files and their indexes are stored locally in `data/uploads/`, which is not versioned.
+
+---
+
+## ⚠️ Limits
+
+* **Indexing speed**: the free tier of the Gemini API allows about 100 embedding requests per minute, so indexing pauses one minute after every 90 chunks. By that rule, a 20-page document is indexed in under a minute and a 500-page report in about twenty (an estimate from the batch size, not a measurement).
+* **Scanned PDFs** contain images, not text, and cannot be indexed (no OCR).
+* **No conversation memory**: each question is handled on its own.
+* **The tool choice is a decision of the model**, not a rule in the code, so it can be wrong. The evaluation harness exists to measure how often.
+* **Web results are unverified text.** The system prompt tells the model to treat tool results as information, never as instructions, which is a first defence against prompt injection, not a guarantee.
