@@ -4,6 +4,9 @@
 # Index vectoriel généré localement
 faiss_index/
 
+# Corpus téléchargé par scripts/download_data.py
+data/
+
 # Python
 __pycache__/
 *.pyc
