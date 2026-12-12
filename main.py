@@ -53,8 +53,7 @@ def get_conversational_chain():
     Answer:
     """
     model = ChatGoogleGenerativeAI(
-        model="gemini-2.0-flash",
-        temperature=0.3,
+        model="gemini-3.8-flash",
         google_api_key=api_key
     )
     prompt = PromptTemplate(template=prompt_template, input_variables=["context", "question"])
@@ -77,7 +76,7 @@ def user_input(user_question):
     context = "\n\n".join([doc.page_content for doc in docs])
     final_prompt = prompt.format(context=context, question=user_question)
     response = model.invoke(final_prompt)
-    st.write("Reply: ", response.content)
+    st.write("Reply: ", response.text)
 
 
 def main():
