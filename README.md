@@ -47,8 +47,25 @@ The system follows the standard RAG lifecycle:
 ### 2. Installation
 ```bash
 # Clone the repository
-git clone [https://github.com/your-username/your-repo-name.git](https://github.com/your-username/your-repo-name.git)
-cd your-repo-name
+git clone https://github.com/ilyas978/treating_PDFssss_ettbt.git
+cd treating_PDFssss_ettbt
 
 # Install dependencies
 pip install -r requirements.txt
+```
+
+### 3. Configuration
+Copy `.env.example` to `.env` and add your API key:
+
+```
+GOOGLE_API_KEY=your_api_key_here
+```
+
+The `.env` file is ignored by Git. Never commit it.
+
+### 4. Run the app
+```bash
+streamlit run main.py
+```
+
+Upload one or more PDF files in the sidebar, click **Submit & Process**, then ask your questions. The FAISS index is built locally in `faiss_index/` and is not versioned.
