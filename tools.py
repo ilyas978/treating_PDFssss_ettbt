@@ -1,36 +1,52 @@
 """The agent's tools.
 
-For each tool the model only sees three things: its name, its docstring and the
-types of its arguments. The docstring is therefore part of the prompt: it is
-what the model reads to decide WHICH tool to call and HOW to fill the arguments.
+For each tool the model only sees three things: its name, its description and
+the types of its arguments. The description is therefore part of the prompt: it
+is what the model reads to decide WHICH tool to call and HOW to fill the arguments.
+
+Nothing here is tied to a particular set of documents: the description of
+search_docs is generated from the catalogue of whatever has been indexed.
 """
 import ast
 import operator
+from pathlib import Path
 
 from ddgs import DDGS
-from langchain_core.tools import tool
+from langchain_core.tools import StructuredTool, tool
 
 import retrieval
 
-INDEX = retrieval.load_index()  # loaded once, not at every tool call
-
 
 # --- search_docs ----------------------------------------------------------------
-@tool
-def search_docs(query: str) -> list[dict]:
-    """Search the 2022 annual reports (10-K filings) of AMD, American Express, Boeing and PepsiCo.
+def describe_documents(catalog: list[dict]) -> str:
+    """Turn the catalogue of indexed documents into the description of search_docs."""
+    listing = "\n".join(f"- {doc['source']} ({doc['pages']} pages): {doc['summary']}" for doc in catalog)
+    return (
+        "Search the documents the user has uploaded. They are:\n"
+        f"{listing}\n\n"
+        "Use it first for any question these documents could answer, even partly. "
+        "If the passages returned do not contain the answer, try once more with other keywords; "
+        "if they still do not, use web_search.\n\n"
+        "Args:\n"
+        "    query: keywords describing the passage to find, in the language of the documents. "
+        "Name the document's subject (for example a company or a topic) when the question is about one of them.\n\n"
+        "Returns the most relevant passages, each with its source document and page."
+    )
 
-    Use it for any question about these four companies' business, strategy, risks
-    or financial figures for fiscal year 2022 and earlier.
-    Do not use it for other companies or for events after 2022.
 
-    Args:
-        query: keywords describing the passage to find, in English. Include the
-            company name. Example: "Boeing total revenues 2022".
+def make_search_docs(index_dir: Path) -> StructuredTool | None:
+    """Build the search tool for one index, or None if nothing has been indexed yet."""
+    catalog = retrieval.load_catalog(index_dir)
+    if not catalog:
+        return None
+    index = retrieval.load_index(index_dir)  # loaded once, not at every tool call
 
-    Returns the most relevant passages, each with its source document and page.
-    """
-    return retrieval.search(query, k=4, index=INDEX)
+    def search_docs(query: str) -> list[dict]:
+        return retrieval.search(query, k=4, index=index)
+
+    # StructuredTool.from_function is what @tool does, with one difference: the
+    # description is passed in instead of being read from a fixed docstring.
+    return StructuredTool.from_function(func=search_docs, name="search_docs", description=describe_documents(catalog))
 
 
 # --- calculator -----------------------------------------------------------------
@@ -87,9 +103,9 @@ def calculator(expression: str) -> str:
 def web_search(query: str) -> list[dict] | str:
     """Search the public web (DuckDuckGo) and return the top results.
 
-    Use it for anything the four annual reports cannot contain: events after 2022,
-    current facts (who is CEO today, latest figures), other companies, general knowledge.
-    Do not use it for questions the 2022 reports can answer: use search_docs instead.
+    Use it for what the user's documents cannot contain or did not contain:
+    recent events, current facts, subjects the documents do not cover.
+    If the question could be answered by the user's documents, search them first.
 
     Args:
         query: a short search-engine query, e.g. "Boeing CEO 2026".
@@ -104,4 +120,12 @@ def web_search(query: str) -> list[dict] | str:
     return [{"title": r["title"], "url": r["href"], "snippet": r["body"]} for r in results]
 
 
-TOOLS = {"search_docs": search_docs, "calculator": calculator, "web_search": web_search}
+# --- The toolbox ----------------------------------------------------------------
+def build_tools(index_dir: Path = retrieval.INDEX_DIR) -> dict:
+    """The tools for one set of indexed documents. Call it again after indexing new
+    documents: the description of search_docs is rebuilt from the new catalogue."""
+    tools = {"calculator": calculator, "web_search": web_search}
+    search_docs = make_search_docs(index_dir)
+    if search_docs is not None:
+        tools = {"search_docs": search_docs, **tools}
+    return tools

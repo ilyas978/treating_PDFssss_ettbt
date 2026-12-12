@@ -1,37 +1,39 @@
 """Retrieval layer: PDF pages -> chunks that remember their source -> FAISS index -> search.
 
-Shared by the RAG baseline and by the agent's `search_docs` tool.
+Works on any set of PDFs. Shared by the RAG baseline and by the agent's
+`search_docs` tool.
 
-Build the index:
-    python retrieval.py        # all pages of every PDF in data/financebench/pdfs
-    python retrieval.py 10     # only the first 10 pages of each PDF (quick test index)
+    python retrieval.py                       # index every PDF of data/financebench/pdfs
+    python retrieval.py --max-pages 10        # only the first 10 pages of each PDF (quick test index)
+    python retrieval.py --catalog-only        # rewrite the catalogue of an existing index
+    python retrieval.py --pdf-dir my/pdfs --index-dir my/index
 """
+import argparse
 import json
-import os
-import sys
 import time
 from pathlib import Path
 
-from dotenv import load_dotenv
 from langchain_community.vectorstores import FAISS
 from langchain_core.documents import Document
-from langchain_google_genai import GoogleGenerativeAIEmbeddings
+from langchain_google_genai import ChatGoogleGenerativeAI, GoogleGenerativeAIEmbeddings
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from PyPDF2 import PdfReader
 
-ROOT = Path(__file__).resolve().parent
+from config import GOOGLE_API_KEY, MODEL, ROOT
+
 PDF_DIR = ROOT / "data" / "financebench" / "pdfs"
 INDEX_DIR = ROOT / "data" / "index"
 STATE_FILE = "build_state.json"  # progress of the last build, stored next to the index
+CATALOG_FILE = "catalog.json"  # what the index contains, stored next to the index
 
-load_dotenv(ROOT / ".env")
+SUMMARY_PROMPT = """Here is the beginning of a document. In ONE sentence of at most 30 words, say what kind \
+of document it is and what it covers, so that a reader can decide whether to search in it.
+
+{text}"""
 
 
 def get_embeddings() -> GoogleGenerativeAIEmbeddings:
-    return GoogleGenerativeAIEmbeddings(
-        model="models/gemini-embedding-001",
-        google_api_key=os.getenv("GOOGLE_API_KEY"),
-    )
+    return GoogleGenerativeAIEmbeddings(model="models/gemini-embedding-001", google_api_key=GOOGLE_API_KEY)
 
 
 def load_pages(pdf_path: Path, max_pages: int | None = None) -> list[Document]:
@@ -61,10 +63,9 @@ def build_index(
     batch_size: int = 90,
     pause: float = 61.0,
 ) -> int:
-    """Embed every chunk and save the FAISS index. Returns the number of chunks."""
-    chunks = []
-    for pdf_path in pdf_paths:
-        chunks.extend(split_pages(load_pages(pdf_path, max_pages)))
+    """Embed every chunk, save the FAISS index and its catalogue. Returns the number of chunks."""
+    documents = {pdf_path: load_pages(pdf_path, max_pages) for pdf_path in pdf_paths}
+    chunks = [chunk for pages in documents.values() for chunk in split_pages(pages)]
 
     embeddings = get_embeddings()
     index, done = _resume(index_dir, len(chunks))
@@ -82,6 +83,7 @@ def build_index(
         if done < len(chunks):
             time.sleep(pause)
 
+    write_catalog(documents, index_dir)
     return len(chunks)
 
 
@@ -111,6 +113,40 @@ def _add_batch(index: FAISS | None, batch: list[Document], embeddings, retries: 
             time.sleep(60)
 
 
+# --- The catalogue --------------------------------------------------------------------
+def write_catalog(documents: dict[Path, list[Document]], index_dir: Path = INDEX_DIR) -> list[dict]:
+    """Describe what the index contains: one entry per document, with a one-sentence summary.
+
+    The agent's model cannot see the index. This catalogue is turned into the
+    description of the search tool, and that description is the only thing the
+    model has to decide whether a question can be answered from the documents.
+    """
+    model = ChatGoogleGenerativeAI(model=MODEL, google_api_key=GOOGLE_API_KEY)
+    catalog = []
+    for pdf_path, pages in documents.items():
+        beginning = "\n".join(page.page_content for page in pages[:3])[:4000]
+        try:
+            summary = model.invoke(SUMMARY_PROMPT.format(text=beginning)).text
+        except Exception as error:  # quota, network: the index is still usable without a summary
+            print(f"no summary for {pdf_path.stem}: {type(error).__name__}", flush=True)
+            summary = "no summary available"
+        # The summary is written from the document's own text and ends up inside
+        # the agent's prompt. Keep it to one short line, so a document cannot
+        # smuggle a long list of instructions into the tool description.
+        summary = " ".join(summary.split())[:300]
+        catalog.append({"source": pdf_path.stem, "pages": len(pages), "summary": summary})
+
+    index_dir.mkdir(parents=True, exist_ok=True)
+    (index_dir / CATALOG_FILE).write_text(json.dumps(catalog, indent=2, ensure_ascii=False), encoding="utf-8")
+    return catalog
+
+
+def load_catalog(index_dir: Path = INDEX_DIR) -> list[dict]:
+    path = index_dir / CATALOG_FILE
+    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
+
+
+# --- Loading and searching --------------------------------------------------------------
 def load_index(index_dir: Path = INDEX_DIR) -> FAISS:
     # The index stores its texts in a pickle file. Unpickling can run arbitrary
     # code, so only ever load an index you built yourself.
@@ -144,6 +180,17 @@ def search(query: str, k: int = 4, index: FAISS | None = None) -> list[dict]:
 
 
 if __name__ == "__main__":
-    limit = int(sys.argv[1]) if len(sys.argv) > 1 else None
-    total = build_index(sorted(PDF_DIR.glob("*.pdf")), max_pages=limit)
-    print(f"index saved to {INDEX_DIR} ({total} chunks)")
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--pdf-dir", type=Path, default=PDF_DIR)
+    parser.add_argument("--index-dir", type=Path, default=INDEX_DIR)
+    parser.add_argument("--max-pages", type=int)
+    parser.add_argument("--catalog-only", action="store_true")
+    args = parser.parse_args()
+
+    pdfs = sorted(args.pdf_dir.glob("*.pdf"))
+    if args.catalog_only:
+        catalog = write_catalog({pdf: load_pages(pdf, args.max_pages) for pdf in pdfs}, args.index_dir)
+        print(json.dumps(catalog, indent=2, ensure_ascii=False))
+    else:
+        total = build_index(pdfs, args.index_dir, max_pages=args.max_pages)
+        print(f"index saved to {args.index_dir} ({total} chunks)")

@@ -1,0 +1,33 @@
+{
+  "_comment": "Our own category for each FinanceBench question about the four reports. Only ids are stored here: the questions and reference answers stay in data/ (downloaded, not committed). 'docs' = the answer can be read in the report. 'multi' = figures must be found in the report AND computed.",
+  "docs": [
+    "financebench_id_00995",
+    "financebench_id_01198",
+    "financebench_id_00917",
+    "financebench_id_01279",
+    "financebench_id_00757",
+    "financebench_id_00476",
+    "financebench_id_01028",
+    "financebench_id_00723",
+    "financebench_id_00720",
+    "financebench_id_01351",
+    "financebench_id_01964",
+    "financebench_id_01981",
+    "financebench_id_01091",
+    "financebench_id_01290",
+    "financebench_id_00464",
+    "financebench_id_00494",
+    "financebench_id_01009",
+    "financebench_id_00735",
+    "financebench_id_01328"
+  ],
+  "multi": [
+    "financebench_id_00222",
+    "financebench_id_00563",
+    "financebench_id_00517",
+    "financebench_id_00678",
+    "financebench_id_00585",
+    "financebench_id_03620",
+    "financebench_id_04481"
+  ]
+}
