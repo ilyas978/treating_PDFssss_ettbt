@@ -11,6 +11,7 @@ Works on any set of PDFs. Shared by the RAG baseline and by the agent's
 import argparse
 import json
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 from langchain_community.vectorstores import FAISS
@@ -25,6 +26,11 @@ PDF_DIR = ROOT / "data" / "financebench" / "pdfs"
 INDEX_DIR = ROOT / "data" / "index"
 STATE_FILE = "build_state.json"  # progress of the last build, stored next to the index
 CATALOG_FILE = "catalog.json"  # what the index contains, stored next to the index
+
+# The free tier allows 100 embedding requests per minute, and every chunk
+# counts as one request: so 90 chunks per batch, then wait a minute.
+BATCH_SIZE = 90
+PAUSE_SECONDS = 61.0
 
 SUMMARY_PROMPT = """Here is the beginning of a document. In ONE sentence of at most 30 words, say what kind \
 of document it is and what it covers, so that a reader can decide whether to search in it.
@@ -60,17 +66,25 @@ def build_index(
     pdf_paths: list[Path],
     index_dir: Path = INDEX_DIR,
     max_pages: int | None = None,
-    batch_size: int = 90,
-    pause: float = 61.0,
+    batch_size: int = BATCH_SIZE,
+    pause: float = PAUSE_SECONDS,
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> int:
-    """Embed every chunk, save the FAISS index and its catalogue. Returns the number of chunks."""
+    """Embed every chunk, save the FAISS index and its catalogue. Returns the number of chunks.
+
+    `on_progress(done, total)` is called before the first batch and after each
+    one, so that an interface can show how far the build is.
+    """
     documents = {pdf_path: load_pages(pdf_path, max_pages) for pdf_path in pdf_paths}
     chunks = [chunk for pages in documents.values() for chunk in split_pages(pages)]
+    if not chunks:
+        # Scanned PDFs are images: there is no text to extract without OCR.
+        raise ValueError("no text could be extracted from these documents")
 
     embeddings = get_embeddings()
     index, done = _resume(index_dir, len(chunks))
-    # The free tier allows 100 embedding requests per minute, and every chunk
-    # counts as one request: so 90 chunks per batch, then wait a minute.
+    if on_progress:
+        on_progress(done, len(chunks))
     for start in range(done, len(chunks), batch_size):
         batch = chunks[start : start + batch_size]
         index = _add_batch(index, batch, embeddings)
@@ -80,6 +94,8 @@ def build_index(
         index.save_local(str(index_dir))
         (index_dir / STATE_FILE).write_text(json.dumps({"total": len(chunks), "done": done}))
         print(f"embedded {done}/{len(chunks)} chunks", flush=True)
+        if on_progress:
+            on_progress(done, len(chunks))
         if done < len(chunks):
             time.sleep(pause)
 
