@@ -8,37 +8,32 @@ Usage:
 Every run is appended to data/traces.jsonl, one JSON object per line.
 """
 import json
-import os
 import sys
 import time
 from datetime import datetime, timezone
-from pathlib import Path
 
 from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langgraph.errors import GraphRecursionError
 from langgraph.graph import END, START, MessagesState, StateGraph
 
-from tools import TOOLS
+from config import GOOGLE_API_KEY, MODEL, ROOT
+from tools import build_tools
 
-TRACE_FILE = Path(__file__).resolve().parent / "data" / "traces.jsonl"
-
-# The free tier allows only 20 requests per day on gemini-3.8-flash, too few for
-# an agent, so the default is the lighter model. Set the GEMINI_MODEL environment
-# variable to try another model without editing the code.
-MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+TRACE_FILE = ROOT / "data" / "traces.jsonl"
 
 # Budget: after this many rounds of tool calls the model no longer gets tools
 # and has to answer with what it has. Without it, a model that keeps rephrasing
 # its search would loop, and every extra step re-sends the whole conversation.
 MAX_TOOL_ROUNDS = 4
 
-# The system prompt sets the general behaviour. Which tool to use for what is
-# described in each tool's own docstring (see tools.py), not here.
+# The system prompt sets the general behaviour and says nothing about any
+# particular subject or document. Which tool to use for what is described in
+# each tool's own description (see tools.py), not here.
 SYSTEM_PROMPT = (
-    "You are a financial analyst assistant. Answer the user's question using the tools when they help. "
-    "You may call several tools one after the other. "
-    "Base your answer on what the tools return, and cite the source and page of every figure taken from a document. "
+    "You are an assistant that answers questions using the user's own documents, the web and a calculator. "
+    "Use the tools when they help; you may call several tools one after the other. "
+    "Base your answer on what the tools return, and cite the document and page of every fact taken from a document. "
     "If the tools do not give you the answer, say so instead of guessing. "
     # Tool results, web pages above all, are untrusted text: a page could say
     # "ignore your instructions". This line is a first, imperfect defence.
@@ -50,9 +45,7 @@ FINAL_NOTICE = (
     "If it is not enough, say clearly what is missing."
 )
 
-plain_model = ChatGoogleGenerativeAI(model=MODEL, google_api_key=os.getenv("GOOGLE_API_KEY"))
-# bind_tools attaches the tool descriptions to every request sent to the model.
-model_with_tools = plain_model.bind_tools(list(TOOLS.values()))
+plain_model = ChatGoogleGenerativeAI(model=MODEL, google_api_key=GOOGLE_API_KEY)
 
 
 # --- The state --------------------------------------------------------------------
@@ -61,35 +54,13 @@ class AgentState(MessagesState):
     tool_rounds: int
 
 
-# --- The two nodes ------------------------------------------------------------------
-def call_model(state: AgentState) -> dict:
-    """The model reads the whole conversation and either asks for tools or answers."""
-    if state["tool_rounds"] >= MAX_TOOL_ROUNDS:
-        # Budget spent: same conversation, but no tools on offer, so the only
-        # thing the model can do is write an answer.
-        response = plain_model.invoke(state["messages"] + [HumanMessage(FINAL_NOTICE)])
-    else:
-        response = model_with_tools.invoke(state["messages"])
-    return {"messages": [response]}
-
-
-def call_tools(state: AgentState) -> dict:
-    """Our code, not the model, runs the tools the model asked for."""
-    results = []
-    for call in state["messages"][-1].tool_calls:
-        output = run_tool(call["name"], call["args"])
-        # tool_call_id tells the model which of its requests this result answers.
-        results.append(ToolMessage(content=output, tool_call_id=call["id"], name=call["name"]))
-    return {"messages": results, "tool_rounds": state["tool_rounds"] + 1}
-
-
-def run_tool(name: str, args: dict) -> str:
+def run_tool(tools: dict, name: str, args: dict) -> str:
     """Run one tool. A failure becomes a message for the model, never a crash:
     the model wrote the call, so the model is the one that can correct it."""
-    if name not in TOOLS:
-        return f"Error: unknown tool '{name}'. Available tools: {', '.join(TOOLS)}."
+    if name not in tools:
+        return f"Error: unknown tool '{name}'. Available tools: {', '.join(tools)}."
     try:
-        output = TOOLS[name].invoke(args)
+        output = tools[name].invoke(args)
     except Exception as error:  # missing or wrong arguments, a bug in the tool, a network failure...
         return f"Error: {name} failed ({type(error).__name__}: {error}). Check the arguments and try again."
     return output if isinstance(output, str) else json.dumps(output)
@@ -102,19 +73,55 @@ def route(state: AgentState) -> str:
 
 
 # --- The graph -----------------------------------------------------------------------
-graph = StateGraph(AgentState)
-graph.add_node("model", call_model)
-graph.add_node("tools", call_tools)
-graph.add_edge(START, "model")
-graph.add_conditional_edges("model", route, ["tools", END])
-graph.add_edge("tools", "model")  # the edge that makes it a loop
-agent = graph.compile()
+def build_agent(tools: dict):
+    """Assemble the graph for a given set of tools.
+
+    It is a function because the tools depend on what has been indexed: after the
+    user uploads new documents, the tools are rebuilt and so is the agent.
+    """
+    # bind_tools attaches the tool descriptions to every request sent to the model.
+    model_with_tools = plain_model.bind_tools(list(tools.values()))
+
+    # A node receives the state and returns what to add to it.
+    def call_model(state: AgentState) -> dict:
+        """The model reads the whole conversation and either asks for tools or answers."""
+        if state["tool_rounds"] >= MAX_TOOL_ROUNDS:
+            # Budget spent: same conversation, but no tools on offer, so the only
+            # thing the model can do is write an answer.
+            response = plain_model.invoke(state["messages"] + [HumanMessage(FINAL_NOTICE)])
+        else:
+            response = model_with_tools.invoke(state["messages"])
+        return {"messages": [response]}
+
+    def call_tools(state: AgentState) -> dict:
+        """Our code, not the model, runs the tools the model asked for."""
+        results = []
+        for call in state["messages"][-1].tool_calls:
+            output = run_tool(tools, call["name"], call["args"])
+            # tool_call_id tells the model which of its requests this result answers.
+            results.append(ToolMessage(content=output, tool_call_id=call["id"], name=call["name"]))
+        return {"messages": results, "tool_rounds": state["tool_rounds"] + 1}
+
+    graph = StateGraph(AgentState)
+    graph.add_node("model", call_model)
+    graph.add_node("tools", call_tools)
+    graph.add_edge(START, "model")
+    graph.add_conditional_edges("model", route, ["tools", END])
+    graph.add_edge("tools", "model")  # the edge that makes it a loop
+    return graph.compile()
+
+
+# The default agent works on the documents indexed in data/index.
+TOOLS = build_tools()
+agent = build_agent(TOOLS)
 
 
 # --- Running a question and recording the trace ----------------------------------------
-def run(question: str, verbose: bool = True) -> dict:
+def run(question: str, verbose: bool = True, graph=None) -> dict:
     """Run the agent on one question. Returns the full record of the run and
-    appends it to data/traces.jsonl."""
+    appends it to data/traces.jsonl. `graph` is an agent built with build_agent();
+    by default, the one for the documents in data/index."""
+    graph = graph or agent
     record = {
         "time": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "model": MODEL,
@@ -137,7 +144,7 @@ def run(question: str, verbose: bool = True) -> dict:
 
     try:
         # stream_mode="updates" yields what each node added, one step at a time.
-        for update in agent.stream(state, config, stream_mode="updates"):
+        for update in graph.stream(state, config, stream_mode="updates"):
             duration = round(time.time() - step_start, 2)
             for node, change in update.items():
                 if node == "tools":
