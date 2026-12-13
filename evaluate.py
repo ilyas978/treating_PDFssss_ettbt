@@ -2,7 +2,7 @@
 
     python evaluate.py questions                 # list the evaluation set
     python evaluate.py retrieval                 # is the evidence page in the top 4? (no chat-model call)
-    python evaluate.py run [--category web] [--limit 5]
+    python evaluate.py run [--category web] [--limit 5] [--system agent]
     python evaluate.py report
 
 `run` can be stopped and restarted: a (question, system) pair that already has a
@@ -37,7 +37,13 @@ REQUIRED_TOOLS = {"docs": ["search_docs"], "multi": ["search_docs", "calculator"
 
 # --- The evaluation set ---------------------------------------------------------------
 def load_questions() -> list[dict]:
-    """FinanceBench questions about our four reports, plus our own hand-written ones."""
+    """FinanceBench questions about our reports, plus our own hand-written ones.
+
+    A question that needs a document which is not in the index is left out: no
+    system could answer it, so it would measure the missing document, not the system.
+    This is what allows an evaluation on a subset of the reports.
+    """
+    indexed = {document["source"] for document in retrieval.load_catalog()}
     labels = json.loads(LABELS.read_text(encoding="utf-8"))
     category_of = {qid: cat for cat in ("docs", "multi") for qid in labels[cat]}
 
@@ -56,7 +62,8 @@ def load_questions() -> list[dict]:
     for line in OWN_QUESTIONS.read_text(encoding="utf-8").splitlines():
         if line.strip():
             questions.append(json.loads(line))
-    return questions
+    # Calculation and web questions have no "source": they need no document.
+    return [q for q in questions if q.get("source") is None or q["source"] in indexed]
 
 
 # --- The judge ------------------------------------------------------------------------
@@ -103,10 +110,11 @@ def tool_choice_ok(question: dict, tools_used: list[str]) -> bool:
     return set(tools_used) == set(question["required_tools"])
 
 
-def run(category: str | None, limit: int | None) -> None:
+def run(category: str | None, limit: int | None, system: str | None = None) -> None:
     questions = [q for q in load_questions() if category in (None, q["category"])][:limit]
     done = {(r["id"], r["system"]) for r in load_results()}
-    todo = [(q, name) for q in questions for name in SYSTEMS if (q["id"], name) not in done]
+    systems = [system] if system else list(SYSTEMS)
+    todo = [(q, name) for q in questions for name in systems if (q["id"], name) not in done]
     print(f"{len(questions)} questions, {len(todo)} runs to do, {len(done)} already done")
 
     for number, (question, name) in enumerate(todo, start=1):
@@ -114,6 +122,11 @@ def run(category: str | None, limit: int | None) -> None:
         if record["stopped"] == "error":
             # Most likely the quota. Stop here; restarting later resumes at this point.
             print(f"stopped at {question['id']} / {name}: {record['error']}")
+            return
+        if any("RESOURCE_EXHAUSTED" in step.get("output", "") for step in record.get("steps", [])):
+            # A tool hit a quota. The agent carries on without it, which would be
+            # recorded as a wrong tool choice: a fault of the quota, not of the agent.
+            print(f"stopped at {question['id']} / {name}: a tool hit a quota, result not recorded")
             return
         try:
             verdict = judge(question["question"], str(question["answer"]), record["answer"])
@@ -173,6 +186,7 @@ def report() -> None:
                   f"| {mean(rows, 'model_calls'):.1f} | {mean(rows, 'tokens'):.0f} | {mean(rows, 'latency_s'):.1f} |")
     forced = sum(r["stopped"] == "step_limit" for r in load_results() if r["system"] == "agent")
     print(f"\nagent runs that hit the tool budget: {forced}")
+    print(f"model: {agent.MODEL} | documents indexed: {', '.join(d['source'] for d in retrieval.load_catalog())}")
 
 
 if __name__ == "__main__":
@@ -180,14 +194,18 @@ if __name__ == "__main__":
     parser.add_argument("command", choices=["questions", "retrieval", "run", "report"])
     parser.add_argument("--category", choices=["docs", "calc", "web", "multi"])
     parser.add_argument("--limit", type=int)
+    parser.add_argument("--system", choices=list(SYSTEMS), help="run only this system")
     args = parser.parse_args()
 
     if args.command == "questions":
-        for q in load_questions():
+        questions = load_questions()
+        for q in questions:
             print(f"{q['category']:5} {q['id']:22} tools={q['required_tools']}  {q['question'][:90]}")
+        print(f"{len(questions)} questions: " + ", ".join(
+            f"{sum(q['category'] == c for q in questions)} {c}" for c in ("docs", "calc", "web", "multi")))
     elif args.command == "retrieval":
         retrieval_report()
     elif args.command == "run":
-        run(args.category, args.limit)
+        run(args.category, args.limit, args.system)
     else:
         report()
